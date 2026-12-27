@@ -1,4 +1,4 @@
-﻿/*
+/*
  License: http://www.apache.org/licenses/LICENSE-2.0
  Home page: https://github.com/DapperLib/Dapper-dot-net
  */
@@ -2018,7 +2018,7 @@ namespace Dapper
                 }
                 return GetTypeDeserializer(type, reader, startBound, length, returnNullIfFirstMissing);
             }
-            return GetSimpleValueDeserializer(type, underlyingType ?? type, startBound, useGetFieldValue);
+            return GetSimpleValueDeserializer(type, underlyingType ?? type, startBound, reader.GetFieldType(startBound), useGetFieldValue);
         }
 
         private static Func<DbDataReader, object> GetHandlerDeserializer(ITypeHandler handler, Type type, int startBound)
@@ -3167,7 +3167,7 @@ namespace Dapper
             return paramReader;
         }
 
-        private static Func<DbDataReader, object> GetSimpleValueDeserializer(Type type, Type effectiveType, int index, bool useGetFieldValue)
+        private static Func<DbDataReader, object> GetSimpleValueDeserializer(Type type, Type effectiveType, int index, Type colType, bool useGetFieldValue)
         {
             // no point using special per-type handling here; it boils down to the same, plus not all are supported anyway (see: SqlDataReader.GetChar - not supported!)
 #pragma warning disable 618
@@ -3214,7 +3214,8 @@ namespace Dapper
                     return val is DBNull ? null! : handler.Parse(type, val)!;
                 };
             }
-            return useGetFieldValue ? ReadViaGetFieldValueFactory(type, index) : ReadViaGetValue(index);
+            // as in the member path, GetFieldValue<T> is only used when the column type is exactly T
+            return useGetFieldValue && colType == (Nullable.GetUnderlyingType(type) ?? type) ? ReadViaGetFieldValueFactory(type, index) : ReadViaGetValue(index);
 
             static Func<DbDataReader, object> ReadViaGetValue(int index)
                 => reader =>
@@ -3921,7 +3922,9 @@ namespace Dapper
         private static void LoadReaderValueOrBranchToDBNullLabel(ILGenerator il, int index, ref LocalBuilder? stringEnumLocal, ValueCopyDiagnosticLocals? valueCopyLocals, Type colType, Type memberType, out Label isDbNullLabel, out bool popWhenNull)
         {
             isDbNullLabel = il.DefineLabel();
-            if (UseGetFieldValue(memberType) && !IsDateTimeFamilyConversion(colType, Nullable.GetUnderlyingType(memberType) ?? memberType))
+            var underlyingMemberType = Nullable.GetUnderlyingType(memberType) ?? memberType;
+            // GetFieldValue<T> does not convert: it throws when the column type differs from T, so only an exact match may use it
+            if (UseGetFieldValue(memberType) && colType == underlyingMemberType && !IsDateTimeFamilyConversion(colType, underlyingMemberType))
             {
                 LoadReaderValueViaGetFieldValue(il, index, memberType, valueCopyLocals, isDbNullLabel, out popWhenNull);
                 return;

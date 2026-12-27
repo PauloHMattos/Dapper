@@ -358,13 +358,14 @@ select 'def' as Name, 2 as Type, 4.0 as Value, 2 as Id, 'qwe' as Name")))
         [Fact]
         public void GetFieldValue_ErrorMessageWhenTheReadItselfFails()
         {
-            // when GetFieldValue<T> throws there is no value to show, and the message must not show the previous column's
+            // a column whose type differs from T is read through GetValue, so its own value is shown; the message must not show the previous column's
             SqlMapper.AddTypeMap(typeof(long), DbType.Int64, useGetFieldValue: true);
             SqlMapper.AddTypeMap(typeof(int), DbType.Int32, useGetFieldValue: true);
             try
             {
                 var ex = Assert.Throws<DataException>(() => connection.Query<HazThrowingSetter>("select cast(7 as bigint) as Id, 'abc' as Value -- GetFieldValue"));
-                Assert.StartsWith("Error parsing column 1 (Value=n/a - ", ex.Message);
+                Assert.StartsWith("Error parsing column 1 (Value=abc - ", ex.Message);
+                Assert.DoesNotContain("Id=7", ex.Message);
                 Assert.NotNull(ex.InnerException);
             }
             finally

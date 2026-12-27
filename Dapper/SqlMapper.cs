@@ -3215,13 +3215,28 @@ namespace Dapper
                 };
             }
             // as in the member path, GetFieldValue<T> is only used when the column type is exactly T
-            return useGetFieldValue && colType == (Nullable.GetUnderlyingType(type) ?? type) ? ReadViaGetFieldValueFactory(type, index) : ReadViaGetValue(index);
+            if (useGetFieldValue && colType == (Nullable.GetUnderlyingType(type) ?? type))
+            {
+                return ReadViaGetFieldValueFactory(type, index);
+            }
+            if (IsCheckedIntegralConversion(colType, effectiveType))
+            {
+                return ReadViaConvertChangeType(index, effectiveType);
+            }
+            return ReadViaGetValue(index);
 
             static Func<DbDataReader, object> ReadViaGetValue(int index)
                 => reader =>
                 {
                     var val = reader.GetValue(index);
                     return val is DBNull ? null! : val;
+                };
+
+            static Func<DbDataReader, object> ReadViaConvertChangeType(int index, Type targetType)
+                => reader =>
+                {
+                    var val = reader.GetValue(index);
+                    return val is DBNull ? null! : Convert.ChangeType(val, targetType, CultureInfo.InvariantCulture);
                 };
         }
 
@@ -3919,6 +3934,65 @@ namespace Dapper
             }
         }
 
+        private static bool IsIntegralSource(Type colType) => colType == typeof(byte) || colType == typeof(short) || colType == typeof(int) || colType == typeof(long);
+
+        private static bool IsIntegralTarget(Type type) => type == typeof(sbyte) || type == typeof(byte) || type == typeof(short) || type == typeof(ushort)
+            || type == typeof(int) || type == typeof(uint) || type == typeof(long) || type == typeof(ulong);
+
+        /// <summary>
+        /// Whether a column is read into an integer member of another type through a typed reader call and a checked conversion,
+        /// so the value is not boxed. GetFieldValue&lt;T&gt; does not convert, so such a column never uses it.
+        /// </summary>
+        private static bool IsCheckedIntegralConversion(Type colType, Type memberType)
+            => colType != memberType && IsIntegralSource(colType) && IsIntegralTarget(memberType);
+
+        private static MethodInfo GetIntegralReader(Type colType)
+        {
+            string name = colType == typeof(byte) ? nameof(DbDataReader.GetByte)
+                : colType == typeof(short) ? nameof(DbDataReader.GetInt16)
+                : colType == typeof(int) ? nameof(DbDataReader.GetInt32)
+                : nameof(DbDataReader.GetInt64);
+            return typeof(DbDataReader).GetMethod(name, [typeof(int)])!;
+        }
+
+        /// <summary>
+        /// The checked conversion from the column value on the stack to <paramref name="targetType"/>. Only a byte column is
+        /// unsigned, and it never converts to byte, so the byte target has no unsigned form.
+        /// </summary>
+        private static OpCode GetCheckedIntegralConversion(Type targetType, bool unsignedSource)
+        {
+            if (targetType == typeof(sbyte)) return unsignedSource ? OpCodes.Conv_Ovf_I1_Un : OpCodes.Conv_Ovf_I1;
+            if (targetType == typeof(byte)) return OpCodes.Conv_Ovf_U1;
+            if (targetType == typeof(short)) return unsignedSource ? OpCodes.Conv_Ovf_I2_Un : OpCodes.Conv_Ovf_I2;
+            if (targetType == typeof(ushort)) return unsignedSource ? OpCodes.Conv_Ovf_U2_Un : OpCodes.Conv_Ovf_U2;
+            if (targetType == typeof(int)) return unsignedSource ? OpCodes.Conv_Ovf_I4_Un : OpCodes.Conv_Ovf_I4;
+            if (targetType == typeof(uint)) return unsignedSource ? OpCodes.Conv_Ovf_U4_Un : OpCodes.Conv_Ovf_U4;
+            if (targetType == typeof(long)) return unsignedSource ? OpCodes.Conv_Ovf_I8_Un : OpCodes.Conv_Ovf_I8;
+            return unsignedSource ? OpCodes.Conv_Ovf_U8_Un : OpCodes.Conv_Ovf_U8;
+        }
+
+        private static void LoadReaderValueViaIntegralReader(ILGenerator il, int index, Type colType, Type memberType, ValueCopyDiagnosticLocals? valueCopyLocals, Label isDbNullLabel, out bool popWhenNull)
+        {
+            popWhenNull = false;
+            var underlyingType = Nullable.GetUnderlyingType(memberType) ?? memberType;
+
+            // same null handling as the GetFieldValue path: test IsDBNull first, then read the typed value
+            il.Emit(OpCodes.Ldarg_0); // stack is now [...][reader]
+            EmitInt32(il, index); // stack is now [...][reader][index]
+            il.Emit(OpCodes.Callvirt, isDbNull); // stack is now [...][bool]
+            il.Emit(OpCodes.Brtrue_S, isDbNullLabel);
+
+            il.Emit(OpCodes.Ldarg_0); // stack is now [...][reader]
+            EmitInt32(il, index); // stack is now [...][reader][index]
+            il.Emit(OpCodes.Callvirt, GetIntegralReader(colType)); // stack is now [...][column-value]
+            valueCopyLocals?.EmitStoreTypedValue(il, index, colType); // stack is now [...][column-value]
+            il.Emit(GetCheckedIntegralConversion(underlyingType, colType == typeof(byte))); // stack is now [...][typed-value]
+            if (underlyingType != memberType)
+            {
+                il.Emit(OpCodes.Newobj, memberType.GetConstructor([underlyingType])!); // stack is now [...][T?]
+            }
+        }
+
         private static void LoadReaderValueOrBranchToDBNullLabel(ILGenerator il, int index, ref LocalBuilder? stringEnumLocal, ValueCopyDiagnosticLocals? valueCopyLocals, Type colType, Type memberType, out Label isDbNullLabel, out bool popWhenNull)
         {
             isDbNullLabel = il.DefineLabel();
@@ -3927,6 +4001,12 @@ namespace Dapper
             if (UseGetFieldValue(memberType) && colType == underlyingMemberType && !IsDateTimeFamilyConversion(colType, underlyingMemberType))
             {
                 LoadReaderValueViaGetFieldValue(il, index, memberType, valueCopyLocals, isDbNullLabel, out popWhenNull);
+                return;
+            }
+
+            if (IsCheckedIntegralConversion(colType, underlyingMemberType) && !typeHandlers.ContainsKey(memberType) && !typeHandlers.ContainsKey(underlyingMemberType))
+            {
+                LoadReaderValueViaIntegralReader(il, index, colType, memberType, valueCopyLocals, isDbNullLabel, out popWhenNull);
                 return;
             }
 
